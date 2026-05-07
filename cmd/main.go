@@ -2,23 +2,33 @@ package main
 
 import (
 	"bytes"
-	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 
+	flag "github.com/spf13/pflag"
+
+	"gomemdump/internal/logger"
 	"gomemdump/pkg"
 )
 
 func main() {
-	var version bool
-	var pid int
-	var err error
+	var (
+		version   bool
+		verbosity int
+		dumpDex   bool
+		pid       int
+		err       error
+	)
 
-	flag.BoolVar(&version, "version", false, "Show version information")
+	flag.BoolVar(&version, "version", false, "show version information")
+	flag.IntVarP(&verbosity, "verbose", "v", 1, "log verbosity: 0=warn, 1=info, 2+=debug")
+	flag.BoolVar(&dumpDex, "dex", false, "include dex/oat/odex/vdex/art artifacts and /data/dalvik-cache")
 	flag.Parse()
+
+	logger.SetLevelFromVerbosity(verbosity)
 
 	if version {
 		fmt.Println("gomemdump v0.1.0")
@@ -27,7 +37,7 @@ func main() {
 
 	args := flag.Args()
 	if len(args) < 1 {
-		fmt.Fprintf(os.Stderr, "Usage: gomemdump <package_name_or_pid> [library_name_filter]\n")
+		logger.Error("missing argument", "usage", "gomemdump <package_name_or_pid> [library_name_filter]")
 		os.Exit(1)
 	}
 
@@ -37,22 +47,25 @@ func main() {
 		libFilter = args[1]
 	}
 
-	// Try parsing as PID first
+	// try parsing as pid first
 	if pid, err = strconv.Atoi(pidOrName); err != nil {
-		// Not a number, try resolving as package name using pidof
+		// not a number, resolve as package name
 		pid, err = resolvePidof(pidOrName)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: process '%s' not found: %v\n", pidOrName, err)
+			logger.Error("process not found", "name", pidOrName, "error", err)
 			os.Exit(1)
 		}
 	}
 
 	if pid <= 0 {
-		fmt.Fprintf(os.Stderr, "Error: invalid PID %d\n", pid)
+		logger.Error("invalid pid", "pid", pid)
 		os.Exit(1)
 	}
 
-	gomemdump.DumpMem(pid, libFilter)
+	gomemdump.DumpMem(pid, gomemdump.Options{
+		LibFilter: libFilter,
+		DumpDex:   dumpDex,
+	})
 }
 
 func resolvePidof(name string) (int, error) {
@@ -66,8 +79,7 @@ func resolvePidof(name string) (int, error) {
 		}
 	}
 
-	// Fallback: search /proc directly if pidof fails or returns nothing (like on some Androids)
-	// Iterate over /proc/[0-9]+/cmdline
+	// fallback: search /proc directly (android pidof quirks)
 	files, err := os.ReadDir("/proc")
 	if err != nil {
 		return 0, err
@@ -86,7 +98,7 @@ func resolvePidof(name string) (int, error) {
 		if err != nil {
 			continue
 		}
-		// cmdline is null-separated, get the first part (argv[0])
+		// cmdline is null-separated, take argv[0]
 		procName := string(bytes.SplitN(cmdline, []byte{0}, 2)[0])
 		if procName == name {
 			return p, nil
