@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 
 	flag "github.com/spf13/pflag"
 
@@ -19,13 +22,17 @@ func main() {
 		version   bool
 		verbosity int
 		dumpDex   bool
+		mapsPath  string
+		outputDir string
 		pid       int
 		err       error
 	)
 
 	flag.BoolVar(&version, "version", false, "show version information")
 	flag.IntVarP(&verbosity, "verbose", "v", 1, "log verbosity: 0=warn, 1=info, 2+=debug")
-	flag.BoolVar(&dumpDex, "dex", false, "include dex/oat/odex/vdex/art artifacts and /data/dalvik-cache")
+	flag.BoolVar(&dumpDex, "dex", false, "include app DEX mappings, including classes*.dex mapped from APKs")
+	flag.StringVar(&mapsPath, "maps", "", "saved maps file on this device (memory still comes from the live PID)")
+	flag.StringVarP(&outputDir, "output", "o", "", "dump output directory")
 	flag.Parse()
 
 	logger.SetLevelFromVerbosity(verbosity)
@@ -36,8 +43,8 @@ func main() {
 	}
 
 	args := flag.Args()
-	if len(args) < 1 {
-		logger.Error("missing argument", "usage", "gomemdump <package_name_or_pid> [library_name_filter]")
+	if len(args) < 1 || len(args) > 2 {
+		logger.Error("expected a target and optional library filter", "usage", "gomemdump <package_name_or_pid> [library_name_filter]")
 		os.Exit(1)
 	}
 
@@ -62,10 +69,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	gomemdump.DumpMem(pid, gomemdump.Options{
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := gomemdump.DumpMemContext(ctx, pid, gomemdump.Options{
 		LibFilter: libFilter,
 		DumpDex:   dumpDex,
-	})
+		MapsPath:  mapsPath,
+		OutputDir: outputDir,
+	}); err != nil {
+		logger.Error("dump failed", "error", err)
+		os.Exit(1)
+	}
 }
 
 func resolvePidof(name string) (int, error) {

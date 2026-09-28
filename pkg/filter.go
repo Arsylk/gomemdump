@@ -25,24 +25,15 @@ const (
 //   - Per-segment rejection logs are only emitted for app-owned segments that
 //     were dropped. These are the cases a user is most likely to investigate
 //     ("why didn't my library dump?"). Non-app segments (/system, [vdso],
-//     pre-start) are counted silently and summarised once at the end to keep
+//     framework) are counted silently and summarised once at the end to keep
 //     output actionable instead of flooding with kernel/system noise.
 func filterSegments(entries []MapEntry, pkgName string, opts Options) []MapEntry {
-	started := false
 	out := make([]MapEntry, 0, len(entries))
 
 	counts := map[string]int{}
-	preStart, libFiltered := 0, 0
+	libFiltered := 0
 
 	for _, e := range entries {
-		if !started {
-			if strings.Contains(e.Path, pkgName) && e.isExec() {
-				started = true
-			} else {
-				preStart++
-				continue
-			}
-		}
 		keep, reason := classifySegment(e, pkgName, opts)
 		if !keep {
 			counts[reason]++
@@ -72,7 +63,6 @@ func filterSegments(entries []MapEntry, pkgName string, opts Options) []MapEntry
 
 	logger.Debug("filter summary",
 		"kept", len(out),
-		"pre_start", preStart,
 		"system", counts[reasonSystem],
 		"oversized", counts[reasonOversized],
 		"non_data", counts[reasonNonData],
@@ -102,6 +92,9 @@ func shouldLogRejection(reason, path string) bool {
 // classifySegment returns (keep, reason). When keep is false, reason names
 // the rule that rejected it.
 func classifySegment(e MapEntry, pkgName string, opts Options) (bool, string) {
+	if !IsInMemRange(e.StartAddr, e.EndAddr) {
+		return false, reasonSystem
+	}
 	if e.size() >= MaxDumpSize {
 		return false, reasonOversized
 	}
@@ -122,7 +115,7 @@ func classifySegment(e MapEntry, pkgName string, opts Options) (bool, string) {
 		if !opts.DumpDex {
 			return false, reasonDexDisabled
 		}
-		if !isAppOwnedDexPath(e.Path, pkgName) {
+		if !isAppOwnedPath(e.Path, pkgName) {
 			// Not the user's app — foreign framework, WebView, system_ext...
 			if strings.HasPrefix(e.Path, "/system/") || strings.HasPrefix(e.Path, "/system_ext/") || strings.HasPrefix(e.Path, "/apex/") {
 				return false, reasonSystem
@@ -142,14 +135,38 @@ func classifySegment(e MapEntry, pkgName string, opts Options) (bool, string) {
 	if !isAppDataPath(e.Path) {
 		return false, reasonNonData
 	}
-	if !strings.Contains(e.Path, pkgName) {
+	if !isAppOwnedPath(e.Path, pkgName) {
 		return false, reasonForeignPkg
 	}
-	// Skip APK files mapped from offset 0 (the central directory / raw zip).
-	if strings.HasSuffix(e.Path, ".apk") && e.Offset == 0 {
+	// APK mappings may contain native libraries or non-executable DEX data.
+	// Resolve their actual ZIP entry before deciding what to include.
+	if strings.HasSuffix(e.Path, ".apk") {
+		if e.Offset == 0 {
+			return false, reasonApkZip
+		}
+		name, err := resolveZipEntry(e.Path, int64(e.Offset))
+		if err != nil {
+			// On a host inspecting device maps the APK may not be accessible.
+			// Native executable mappings are still useful in that case.
+			if e.isExec() {
+				return true, ""
+			}
+			return false, reasonApkZip
+		}
+		if isDexArtifact(name) {
+			if opts.DumpDex {
+				return true, ""
+			}
+			return false, reasonDexDisabled
+		}
+		if strings.HasSuffix(name, ".so") {
+			return true, ""
+		}
 		return false, reasonApkZip
 	}
-	if !e.isExec() {
+	// Keep native headers and data as well as executable code, even when
+	// the loader maps them with overlapping or discontinuous file offsets.
+	if !e.isExec() && !strings.HasSuffix(e.Path, ".so") {
 		return false, reasonAnonNonExec
 	}
 	return true, ""
@@ -187,9 +204,11 @@ func isDexArtifact(path string) bool {
 // isAppDataPath reports whether path lives in a tree the app can legitimately
 // own non-DEX segments from.
 func isAppDataPath(path string) bool {
-	return strings.HasPrefix(path, "/data/data/") ||
+	return strings.HasPrefix(path, "/data/local/tmp/") ||
+		strings.HasPrefix(path, "/data/data/") ||
 		strings.HasPrefix(path, "/data/app/") ||
-		strings.HasPrefix(path, "/data/user/")
+		strings.HasPrefix(path, "/data/user/") ||
+		strings.HasPrefix(path, "/data/user_de/")
 }
 
 // isAotBundle matches the app-level AOT artifacts ART produces at install
@@ -205,8 +224,8 @@ func isAotBundle(path string) bool {
 	return strings.Contains(path, "/oat/") && strings.HasPrefix(base, "base.")
 }
 
-// isAppOwnedDexPath reports whether a DEX/OAT/ODEX/VDEX/ART path is owned by
-// the target app and therefore worth dumping. Kept narrow on purpose:
+// isAppOwnedPath matches package directory boundaries, rather than arbitrary
+// occurrences of the package name in another app's subdirectories.
 //
 //  1. /data/app/<hash>/<pkg>-<hash>/...  — installed APK's compiled artifacts.
 //  2. /data/data/<pkg>/... and /data/user/<uid>/<pkg>/... — app private
@@ -217,7 +236,7 @@ func isAotBundle(path string) bool {
 //
 // Notably excluded: /data/dalvik-cache (shared boot classpath + system OAT),
 // /system/framework, /system_ext, other package dirs under /data/app.
-func isAppOwnedDexPath(path, pkgName string) bool {
+func isAppOwnedPath(path, pkgName string) bool {
 	if pkgName == "" {
 		return false
 	}
@@ -225,17 +244,24 @@ func isAppOwnedDexPath(path, pkgName string) bool {
 		return true
 	}
 	// /data/data/<pkg>/... or /data/user/<n>/<pkg>/...
-	if strings.HasPrefix(path, "/data/data/"+pkgName+"/") ||
-		strings.Contains(path, "/data/user/") && strings.Contains(path, "/"+pkgName+"/") {
+	if strings.HasPrefix(path, "/data/data/"+pkgName+"/") {
 		return true
+	}
+	for _, prefix := range []string{"/data/user/", "/data/user_de/"} {
+		if rest, ok := strings.CutPrefix(path, prefix); ok {
+			_, rest, found := strings.Cut(rest, "/")
+			return found && strings.HasPrefix(rest, pkgName+"/")
+		}
 	}
 	// /data/app/<install-hash>/<pkg>-<hash>/... — the dir segment containing
 	// pkgName must start with "<pkgName>-" to avoid matching other packages
 	// that merely share a prefix.
-	if strings.HasPrefix(path, "/data/app/") {
-		if idx := strings.Index(path, "/"+pkgName+"-"); idx >= 0 {
-			return true
+	if rest, ok := strings.CutPrefix(path, "/data/app/"); ok {
+		parts := strings.Split(rest, "/")
+		if strings.HasPrefix(parts[0], "~~") {
+			parts = parts[1:]
 		}
+		return len(parts) >= 2 && strings.HasPrefix(parts[0], pkgName+"-")
 	}
 	return false
 }

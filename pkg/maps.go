@@ -51,7 +51,7 @@ func parseMapLine(line string) (MapEntry, bool) {
 	start, err1 := strconv.ParseUint(lo, 16, 64)
 	end, err2 := strconv.ParseUint(hi, 16, 64)
 	offset, err3 := strconv.ParseUint(fields[2], 16, 64)
-	if err1 != nil || err2 != nil || err3 != nil {
+	if err1 != nil || err2 != nil || err3 != nil || end <= start {
 		return MapEntry{}, false
 	}
 
@@ -64,7 +64,7 @@ func parseMapLine(line string) (MapEntry, bool) {
 }
 
 // mergeSegments combines contiguous segments that belong to the same mapped
-// object (e.g. a library followed by its anonymous BSS/JIT extension).
+// file with contiguous file offsets. Anonymous allocations stay separate.
 func mergeSegments(entries []MapEntry) []MapEntry {
 	if len(entries) == 0 {
 		return nil
@@ -76,6 +76,10 @@ func mergeSegments(entries []MapEntry) []MapEntry {
 			if next.EndAddr > cur.EndAddr {
 				cur.EndAddr = next.EndAddr
 			}
+			// Preserve executable permissions when the first mapping is read-only.
+			if next.isExec() && !cur.isExec() {
+				cur.Perms = next.Perms
+			}
 		} else {
 			merged = append(merged, cur)
 			cur = next
@@ -85,12 +89,24 @@ func mergeSegments(entries []MapEntry) []MapEntry {
 }
 
 func canMerge(cur, next MapEntry) bool {
-	if cur.Path == next.Path {
-		return true
+	if next.StartAddr != cur.EndAddr || cur.Path != next.Path {
+		return false
 	}
-	// Allow merging a trailing anonymous/memfd segment (e.g. BSS, JIT) into
-	// the preceding named mapping, provided they are contiguous.
-	return next.isAnon() &&
-		next.StartAddr == cur.EndAddr &&
-		!shouldSkip(next.Path, next.StartAddr, next.EndAddr)
+	// Anonymous names are not object identities. In particular, consecutive
+	// unnamed allocations and memfd mappings can belong to different objects.
+	if cur.isAnon() {
+		return false
+	}
+	if next.Offset != cur.Offset+cur.size() {
+		return false
+	}
+	if strings.HasSuffix(cur.Path, ".apk") {
+		curEntry, err := resolveZipMapping(cur.Path, int64(cur.Offset))
+		if err != nil {
+			return false
+		}
+		nextEntry, err := resolveZipMapping(next.Path, int64(next.Offset))
+		return err == nil && curEntry.Offset == nextEntry.Offset
+	}
+	return true
 }

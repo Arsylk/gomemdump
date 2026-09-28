@@ -1,11 +1,10 @@
 set_project("gomemdump")
-set_version("0.0.1")
+set_version("0.1.0")
 
 add_rules("mode.debug", "mode.release")
 
 -- Android config
 local android_api     = "21"
-local android_arch    = "arm64-v8a"
 local android_outname = "gomemdump-android-arm64"
 local android_remote  = "/data/local/tmp/gomemdump-bin"
 
@@ -73,6 +72,8 @@ task("android-run")
         usage = "xmake android-run [-- args...]",
         description = "push android binary and run on device via adb (root)",
         options = {
+            {nil, "usb", "k", nil, "select the USB device (adb -d)"},
+            {nil, "serial", "kv", nil, "select an ADB device by serial"},
             {nil, "args", "vs", nil, "arguments forwarded to gomemdump"},
         },
     })
@@ -80,33 +81,53 @@ task("android-run")
         import("core.base.option")
         import("core.project.task")
 
-        -- ensure build
-        task.run("build", {target = "android"})
-
-        local outfile = path.join("dist", android_outname)
-        if not os.isfile(outfile) then
-            raise("android binary missing: " .. outfile)
-        end
-
         -- detect adb
         local adb = try { function () return os.iorunv("which", {"adb"}):trim() end }
         if not adb or adb == "" then
             raise("adb not found in PATH")
         end
 
+        local usb = option.get("usb")
+        local serial = option.get("serial")
+        if usb and serial then
+            raise("use either --usb or --serial")
+        end
+
+        task.run("build", {target = "android"})
+        local outfile = path.join("dist", android_outname)
+        if not os.isfile(outfile) then
+            raise("android binary missing: " .. outfile)
+        end
+        local function run_adb(args)
+            local selected = {}
+            if usb then
+                table.insert(selected, "-d")
+            elseif serial then
+                table.insert(selected, "-s")
+                table.insert(selected, serial)
+            end
+            for _, arg in ipairs(args) do
+                table.insert(selected, arg)
+            end
+            os.execv(adb, selected)
+        end
+        local function shell_quote(arg)
+            return "'" .. arg:gsub("'", "'\\''") .. "'"
+        end
+
         -- push
         cprint("${blue}[push]${clear} %s -> %s", outfile, android_remote)
-        os.execv("adb", {"push", outfile, android_remote})
-        os.execv("adb", {"shell", "chmod", "755", android_remote})
+        run_adb({"push", outfile, android_remote})
+        run_adb({"shell", "chmod", "755", android_remote})
 
         -- forward cli args
         local args = option.get("args") or {}
-        local shell_args = {android_remote}
+        local shell_args = {shell_quote(android_remote)}
         for _, a in ipairs(args) do
-            table.insert(shell_args, a)
+            table.insert(shell_args, shell_quote(a))
         end
         local cmdline = table.concat(shell_args, " ")
 
         cprint("${blue}[run]${clear} su -c '%s'", cmdline)
-        os.execv("adb", {"shell", "su", "-c", cmdline})
+        run_adb({"shell", "su -c " .. shell_quote(cmdline)})
     end)

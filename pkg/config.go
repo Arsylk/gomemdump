@@ -1,12 +1,5 @@
 package gomemdump
 
-// Address range considered "interesting" on 64-bit Android. Segments outside
-// this window are almost always kernel/linker pages or guard regions.
-const (
-	MEM_MIN = 0x6000000000
-	MEM_MAX = 0x7fffffffff
-)
-
 // Tuning knobs for the dumper pipeline.
 const (
 	DumpWorkers = 8
@@ -21,14 +14,19 @@ type Options struct {
 	// this substring.
 	LibFilter string
 
-	// DumpDex enables DEX/OAT/ODEX/VDEX/ART artifacts and the
-	// /data/dalvik-cache tree. Off by default because these files are
-	// typically large and rarely what a caller wants from a native dump.
+	// MapsPath optionally reads a saved device maps file instead of live maps.
+	// Memory is always read from the specified live PID.
+	MapsPath string
+
+	// OutputDir overrides the automatically selected output directory.
+	OutputDir string
+
+	// DumpDex enables app-owned DEX mappings and directly mapped APK DEX
+	// entries. Shared boot artifacts and install-time AOT bundles are skipped.
 	DumpDex bool
 }
 
-// IsInMemRange reports whether [start,end) lies within the interesting
-// 64-bit userspace window.
+// IsInMemRange accepts valid userspace mappings, including 32-bit processes.
 func IsInMemRange(start, end uint64) bool {
-	return start > MEM_MIN && end < MEM_MAX
+	return start < end && end <= 1<<63-1
 }
